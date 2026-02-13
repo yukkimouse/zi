@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>電流と磁界 シミュレーター</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{
+  font-family:'Hiragino Kaku Gothic ProN','メイリオ',Meiryo,sans-serif;
+  background:#f0f2f5;color:#1a1a2e;overflow:hidden;height:100vh;height:100dvh;
+}
+#app{display:flex;flex-direction:column;height:100vh;height:100dvh}
+header{
+  background:#fff;padding:8px 12px;box-shadow:0 2px 8px rgba(0,0,0,.08);z-index:10;
+  flex-shrink:0;
+}
+header h1{font-size:15px;font-weight:700;text-align:center;margin-bottom:6px;letter-spacing:.05em}
+.mode-tabs{display:flex;gap:6px;justify-content:center}
+.mode-btn{
+  padding:7px 18px;border:2px solid #d1d5db;border-radius:20px;background:#fff;
+  font-size:13px;font-weight:600;cursor:pointer;transition:all .2s;color:#6b7280;
+  font-family:inherit;
+}
+.mode-btn:hover{border-color:#2563eb;color:#2563eb}
+.mode-btn.active{background:#2563eb;border-color:#2563eb;color:#fff}
+.canvas-wrap{flex:1;position:relative;overflow:hidden;background:#fff;min-height:0}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+.hint{
+  position:absolute;bottom:6px;left:50%;transform:translateX(-50%);
+  font-size:11px;color:#94a3b8;pointer-events:none;white-space:nowrap;
+}
+.controls{
+  background:#fff;padding:10px 12px;box-shadow:0 -2px 8px rgba(0,0,0,.08);
+  display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;
+  z-index:10;flex-shrink:0;
+}
+.cg{display:flex;align-items:center;gap:6px}
+.cl{font-size:12px;color:#555;white-space:nowrap;font-weight:500}
+.btn{
+  padding:7px 14px;border:2px solid #d1d5db;border-radius:8px;background:#fff;
+  font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;
+  white-space:nowrap;font-family:inherit;color:#374151;
+}
+.btn:hover{border-color:#2563eb;color:#2563eb}
+.btn.on{background:#eef2ff;border-color:#2563eb;color:#2563eb}
+.btn.accent{border-color:#f59e0b;color:#d97706}
+.btn.accent:hover{background:#fffbeb}
+input[type=range]{
+  width:100px;height:6px;-webkit-appearance:none;appearance:none;
+  background:#e2e8f0;border-radius:3px;outline:none;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:24px;height:24px;border-radius:50%;
+  background:#2563eb;cursor:pointer;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.2);
+}
+input[type=range]::-moz-range-thumb{
+  width:24px;height:24px;border-radius:50%;background:#2563eb;cursor:pointer;
+  border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.2);
+}
+@media(max-width:600px){
+  header h1{font-size:13px;margin-bottom:4px}
+  .mode-btn{padding:6px 12px;font-size:11px}
+  .controls{padding:8px 8px;gap:6px}
+  .btn{padding:5px 10px;font-size:11px}
+  .cl{font-size:11px}
+  input[type=range]{width:70px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>電流と磁界 シミュレーター</h1>
+    <nav class="mode-tabs" id="modeTabs"></nav>
+  </header>
+  <div class="canvas-wrap">
+    <canvas id="sim"></canvas>
+    <div class="hint" id="hint">方位磁針をドラッグして移動できます</div>
+  </div>
+  <div class="controls" id="controls"></div>
+</div>
+
+<script>
+(function(){
+'use strict';
+
+/* =====================================================================
+ * 設定値（物理定数・UIパラメータ）
+ * ===================================================================== */
+var CFG = {
+  /* --- 方位磁針の運動パラメータ ---
+   * COUPLING : 磁界と針の結合定数。大きいほど針が磁界に敏感に反応する。
+   * DAMPING  : 減衰係数。空気抵抗や摩擦に相当し、針の振動を徐々に止める。
+   *            小さいと長く振動し、大きいと素早く静止する。
+   * SUBSTEPS : 1フレーム内の物理演算分割数。多いほど数値積分が安定する。
+   */
+  COUPLING: 600,
+  DAMPING: 5,
+  SUBSTEPS: 4,
+
+  /* --- グリッド ---*/
+  GRID_SPACE: 48,
+
+  /* --- 磁力線追跡 --- */
+  FL_STEP: 3,
+  FL_MAX: 500,
+  FL_COUNT: 16,
+
+  /* --- 方位磁針の描画半径 --- */
+  MAIN_R: 26,
+  GRID_R: 10,
+
+  /* --- 棒磁石 --- */
+  MAG_HALF: 60,
+
+  /* --- コイル --- */
+  COIL_HW: 100,
+  COIL_HH: 35,
+
+  DT: 1/60
+};
+
+/* =====================================================================
+ * アプリケーション状態
+ * ===================================================================== */
+var S = {
+  mode: 'magnet',
+  curDir: 1,       // 電流の向き: 1 or -1
+  strength: 1.0,
+  showFL: true,    // 磁力線表示
+  showGrid: true,  // グリッドモード
+  compass: { x:0, y:0, angle:0, omega:0 },
+  grid: [],
+  dragging: false,
+  w:0, h:0, cx:0, cy:0
+};
+
+/* =====================================================================
+ * キャンバス初期化
+ * ===================================================================== */
+var canvas = document.getElementById('sim');
+var ctx = canvas.getContext('2d');
+
+function resize(){
+  var wrap = canvas.parentElement;
+  var r = wrap.getBoundingClientRect();
+  var dpr = window.devicePixelRatio || 1;
+  S.w = r.width; S.h = r.height;
+  S.cx = r.width/2; S.cy = r.height/2;
+  canvas.width = r.width*dpr;
+  canvas.height = r.height*dpr;
+  canvas.style.width = r.width+'px';
+  canvas.style.height = r.height+'px';
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  initGrid();
+  if(!S.dragging){
+    S.compass.x = S.cx + 130;
+    S.compass.y = S.cy - 70;
+  }
+}
+
+function initGrid(){
+  S.grid = [];
+  var sp = CFG.GRID_SPACE;
+  var cols = Math.ceil(S.w/sp)+1;
+  var rows = Math.ceil(S.h/sp)+1;
+  var ox = (S.w - (cols-1)*sp)/2;
+  var oy = (S.h - (rows-1)*sp)/2;
+  for(var r=0;r<rows;r++){
+    for(var c=0;c<cols;c++){
+      S.grid.push({ x:ox+c*sp, y:oy+r*sp, angle:0, omega:0 });
+    }
+  }
+}
+
+/* =====================================================================
+ * 磁界計算
+ *
+ * 各モードで異なる数学モデルを使い、任意の座標(x,y)での
+ * 磁界ベクトル {x, y} を返す。
+ * ===================================================================== */
+
+/**
+ * 【棒磁石モード】 磁気単極子モデル
+ *
+ * 棒磁石をN極（+q）とS極（-q）の2つの磁荷として近似する。
+ * 各磁荷が作る磁界はクーロンの法則と同じ形：
+ *   B = q * r_vec / |r|^3
+ * N極(+q)からは磁力線が放射状に出て、S極(-q)には吸い込まれる。
+ * 任意の点での合成磁界は、両極からの寄与のベクトル和。
+ *
+ * ソフトニング項 (r² + ε) を使い、極の直上での発散を防止する。
+ */
+function magnetField(x,y){
+  var hl = CFG.MAG_HALF * S.strength;
+  var q  = 900 * S.strength;
+  // N極(右・赤)
+  var nx = S.cx+hl, ny = S.cy;
+  var dnx=x-nx, dny=y-ny;
+  var rn = Math.sqrt(dnx*dnx+dny*dny+150);
+  var rn3=rn*rn*rn;
+  // S極(左・青)
+  var sx = S.cx-hl, sy = S.cy;
+  var dsx=x-sx, dsy=y-sy;
+  var rs = Math.sqrt(dsx*dsx+dsy*dsy+150);
+  var rs3=rs*rs*rs;
+  return {
+    x: q*(dnx/rn3 - dsx/rs3),
+    y: q*(dny/rn3 - dsy/rs3)
+  };
+}
+
+/**
+ * 【直線電流モード】 ビオ・サバールの法則（無限長直線電流）
+ *
+ * 直線電流が作る磁界の大きさは導線からの距離 r に反比例する:
+ *   |B| = μ₀I / (2πr)
+ *
+ * 方向は「右ねじの法則」に従い、電流の周りの同心円の接線方向。
+ *   電流が紙面手前（⊙）→ 反時計回り
+ *   電流が紙面奥 （⊗）→ 時計回り
+ *
+ * Canvas座標系（y軸下向き）での磁界ベクトル:
+ *   Bx =  I · dy / r²   (接線方向x成分)
+ *   By = -I · dx / r²   (接線方向y成分)
+ *
+ * これは物理座標系 B = (μ₀I/2π) × (-sinφ, cosφ) / r を
+ * Canvas座標に変換した結果と一致する。
+ */
+function wireField(x,y){
+  var dx=x-S.cx, dy=y-S.cy;
+  var r2=dx*dx+dy*dy;
+  if(r2<30) return {x:0,y:0};
+  var I = S.curDir * S.strength * 500;
+  return { x: I*dy/r2, y: -I*dx/r2 };
+}
+
+/**
+ * 【コイル（ソレノイド）モード】 磁気双極子の重ね合わせ + 内部一様場
+ *
+ * ソレノイドを、軸に沿って並んだ N 個の磁気双極子として近似。
+ * 各双極子はコイルの1巻きに対応し、双極子モーメント m はコイル軸方向。
+ *
+ * 磁気双極子の磁界（モーメントがx軸方向の場合）:
+ *   Bx = m · (2·dx² - dy²) / r⁵
+ *   By = m · 3·dx·dy / r⁵
+ * ここで dx, dy は双極子からの変位、r は距離。
+ *
+ * 外部: 双極子の和により棒磁石と同様のパターンが得られる。
+ * 内部: 双極子近似だけでは不十分なため、
+ *        実際のソレノイド内部の一様磁界を補正項として加える。
+ *        内部磁界の向きは右ねじの法則で決まり、
+ *        コイルの巻き方向に右手の指を沿わせた時の
+ *        親指の向きがN極（磁界の向き）となる。
+ */
+function coilField(x,y){
+  var hw=CFG.COIL_HW, hh=CFG.COIL_HH;
+  var nd=24;
+  var m = S.curDir * S.strength * 45;
+  var bx=0, by=0;
+
+  for(var i=0;i<nd;i++){
+    var t=(i+0.5)/nd;
+    var x0=S.cx-hw+t*hw*2;
+    var dx=x-x0, dy=y-S.cy;
+    var r2=dx*dx+dy*dy;
+    var sr2=r2+700;
+    var sr=Math.sqrt(sr2);
+    var sr5=sr2*sr2*sr;
+    bx += m*(2*dx*dx-dy*dy)/sr5;
+    by += m*3*dx*dy/sr5;
+  }
+
+  // コイル内部：一様磁界の補正
+  var inX = x>S.cx-hw && x<S.cx+hw;
+  var inY = Math.abs(y-S.cy)<hh;
+  if(inX && inY){
+    var ex = Math.min(x-(S.cx-hw), (S.cx+hw)-x);
+    var ey = hh - Math.abs(y-S.cy);
+    var bl = Math.min(ex/25,1)*Math.min(ey/12,1);
+    bx += S.curDir * S.strength * 0.018 * bl;
+  }
+  return {x:bx, y:by};
+}
+
+function getField(x,y){
+  switch(S.mode){
+    case 'magnet': return magnetField(x,y);
+    case 'wire':   return wireField(x,y);
+    case 'coil':   return coilField(x,y);
+  }
+  return {x:0,y:0};
+}
+
+/* =====================================================================
+ * 方位磁針の物理シミュレーション（慣性・減衰付き回転運動）
+ *
+ * 方位磁針の針は、以下の運動方程式に従って回転する:
+ *
+ *   I · dω/dt = τ_磁気 + τ_減衰
+ *
+ * ここで:
+ *   I       = 慣性モーメント（ここでは1に正規化）
+ *   ω       = 角速度 [rad/s]
+ *   τ_磁気  = -k · |B| · sin(θ - θ_B)
+ *             磁界方向 θ_B に針の向き θ を揃えようとするトルク。
+ *             sin関数の性質により、ずれが大きいほど強く、
+ *             θ = θ_B で平衡（トルク=0）となる。
+ *
+ *   τ_減衰  = -γ · ω
+ *             角速度に比例する抵抗トルク。
+ *             摩擦や空気抵抗をモデル化し、振動を収束させる。
+ *
+ * この系は「減衰調和振動子」（小角近似の場合）であり、
+ * 減衰比 ζ = γ / (2√(k·|B|)) に応じて:
+ *   ζ < 1 : 減衰振動（ゆらゆら揺れてから止まる）← 本シミュレーションの目標
+ *   ζ = 1 : 臨界減衰（最速で止まる）
+ *   ζ > 1 : 過減衰（ゆっくり収束、振動なし）
+ *
+ * 磁界が強い場所では ζ が小さくなるため振動的に、
+ * 弱い場所では ζ が大きくなるため穏やかに収束する。
+ * これにより場所ごとに異なるリアルな応答が実現される。
+ *
+ * 数値積分: シンプレクティック・オイラー法
+ *   1) ω(t+dt) = ω(t) + α·dt
+ *   2) θ(t+dt) = θ(t) + ω(t+dt)·dt
+ * 標準オイラー法と異なり、まず速度を更新してから位置を更新するため、
+ * エネルギー保存性が良く、長時間のシミュレーションでも安定する。
+ * さらに SUBSTEPS 分割して Δt を小さくし精度を向上させている。
+ * ===================================================================== */
+function updateCompass(c, dt){
+  var f = getField(c.x, c.y);
+  var mag = Math.sqrt(f.x*f.x + f.y*f.y);
+  if(mag < 1e-12) return;
+  var fAngle = Math.atan2(f.y, f.x);
+  var sub = dt / CFG.SUBSTEPS;
+
+  for(var s=0; s<CFG.SUBSTEPS; s++){
+    var diff = c.angle - fAngle;
+    // 角度差を [-π, π] に正規化（最短経路で回転するため）
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    var torque = -CFG.COUPLING * mag * Math.sin(diff);
+    var damp   = -CFG.DAMPING * c.omega;
+    var alpha  = torque + damp;
+    // シンプレクティック・オイラー法: 速度→位置の順で更新
+    c.omega += alpha * sub;
+    c.angle += c.omega * sub;
+  }
+}
+
+/* =====================================================================
+ * 描画関数群
+ * ===================================================================== */
+
+// --- 棒磁石を描画 ---
+function drawMagnet(){
+  var hl = CFG.MAG_HALF * S.strength;
+  var mh = 22; // 磁石の高さの半分
+  var cx=S.cx, cy=S.cy;
+  var r=6; // 角丸
+
+  // S極（左・青）
+  ctx.fillStyle='#3b82f6';
+  roundRect(cx-hl, cy-mh, hl, mh*2, r, 0);
+  ctx.fill();
+  // N極（右・赤）
+  ctx.fillStyle='#ef4444';
+  roundRect(cx, cy-mh, hl, mh*2, 0, r);
+  ctx.fill();
+  // 境界線
+  ctx.strokeStyle='#1e293b';
+  ctx.lineWidth=1.5;
+  roundRect(cx-hl, cy-mh, hl*2, mh*2, r, r);
+  ctx.stroke();
+  // 中央の仕切り線
+  ctx.beginPath();
+  ctx.moveTo(cx, cy-mh);
+  ctx.lineTo(cx, cy+mh);
+  ctx.stroke();
+  // ラベル
+  ctx.fillStyle='#fff';
+  ctx.font='bold 16px sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.fillText('S', cx-hl/2, cy);
+  ctx.fillText('N', cx+hl/2, cy);
+}
+
+// 角丸矩形パスのヘルパー（左上のみ・右上のみ角丸に対応）
+function roundRect(x,y,w,h,rl,rr){
+  ctx.beginPath();
+  ctx.moveTo(x+rl,y);
+  ctx.lineTo(x+w-rr,y);
+  if(rr) ctx.arcTo(x+w,y,x+w,y+rr,rr); else ctx.lineTo(x+w,y);
+  ctx.lineTo(x+w,y+h-rr);
+  if(rr) ctx.arcTo(x+w,y+h,x+w-rr,y+h,rr); else ctx.lineTo(x+w,y+h);
+  ctx.lineTo(x+rl,y+h);
+  if(rl) ctx.arcTo(x,y+h,x,y+h-rl,rl); else ctx.lineTo(x,y+h);
+  ctx.lineTo(x,y+rl);
+  if(rl) ctx.arcTo(x,y,x+rl,y,rl); else ctx.lineTo(x,y);
+  ctx.closePath();
+}
+
+// --- 導線（直線電流の断面）を描画 ---
+function drawWire(){
+  var cx=S.cx, cy=S.cy, r=22;
+  // 導線の円
+  ctx.beginPath();
+  ctx.arc(cx,cy,r,0,Math.PI*2);
+  ctx.fillStyle='#fef3c7';
+  ctx.fill();
+  ctx.strokeStyle='#d97706';
+  ctx.lineWidth=2.5;
+  ctx.stroke();
+
+  if(S.curDir === 1){
+    // ⊙ 電流が紙面手前に向かう（ドット）
+    ctx.beginPath();
+    ctx.arc(cx,cy,5,0,Math.PI*2);
+    ctx.fillStyle='#92400e';
+    ctx.fill();
+  } else {
+    // ⊗ 電流が紙面奥に向かう（クロス）
+    ctx.strokeStyle='#92400e';
+    ctx.lineWidth=3;
+    ctx.beginPath();
+    ctx.moveTo(cx-8,cy-8); ctx.lineTo(cx+8,cy+8);
+    ctx.moveTo(cx+8,cy-8); ctx.lineTo(cx-8,cy+8);
+    ctx.stroke();
+  }
+
+  // ラベル
+  ctx.fillStyle='#92400e';
+  ctx.font='bold 11px sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='top';
+  var label = S.curDir===1 ? '電流: 手前 ⊙' : '電流: 奥 ⊗';
+  ctx.fillText(label, cx, cy+r+6);
+}
+
+// --- コイル（ソレノイド）を描画 ---
+function drawCoil(){
+  var cx=S.cx, cy=S.cy;
+  var hw=CFG.COIL_HW, hh=CFG.COIL_HH;
+  var nturns = 8; // 描画するターン数
+
+  // コイル本体（半透明の背景）
+  ctx.fillStyle='rgba(253,230,138,0.3)';
+  ctx.strokeStyle='#d97706';
+  ctx.lineWidth=2;
+  ctx.fillRect(cx-hw, cy-hh, hw*2, hh*2);
+  ctx.strokeRect(cx-hw, cy-hh, hw*2, hh*2);
+
+  // 導線の断面を上下に描画
+  var wr = 7; // 導線断面の半径
+  for(var i=0;i<nturns;i++){
+    var t=(i+0.5)/nturns;
+    var wx=cx-hw+t*hw*2;
+
+    // --- 上側の導線断面 ---
+    ctx.beginPath();
+    ctx.arc(wx, cy-hh, wr, 0, Math.PI*2);
+    ctx.fillStyle='#fef3c7';
+    ctx.fill();
+    ctx.strokeStyle='#b45309';
+    ctx.lineWidth=1.5;
+    ctx.stroke();
+
+    // 電流方向シンボル（右ねじの法則に基づく）
+    // curDir=1 → N極が右 → 右端から見てCCW → 上の導線は奥向き(⊗)
+    if(S.curDir === 1){
+      // 上: ⊗（奥向き）
+      drawCross(wx, cy-hh, wr*0.5);
+    } else {
+      // 上: ⊙（手前向き）
+      drawDot(wx, cy-hh, 2.5);
+    }
+
+    // --- 下側の導線断面 ---
+    ctx.beginPath();
+    ctx.arc(wx, cy+hh, wr, 0, Math.PI*2);
+    ctx.fillStyle='#fef3c7';
+    ctx.fill();
+    ctx.strokeStyle='#b45309';
+    ctx.lineWidth=1.5;
+    ctx.stroke();
+
+    if(S.curDir === 1){
+      // 下: ⊙（手前向き）
+      drawDot(wx, cy+hh, 2.5);
+    } else {
+      // 下: ⊗（奥向き）
+      drawCross(wx, cy+hh, wr*0.5);
+    }
+  }
+
+  // N極・S極ラベル
+  ctx.font='bold 14px sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  if(S.curDir===1){
+    ctx.fillStyle='#ef4444';
+    ctx.fillText('N', cx+hw+16, cy);
+    ctx.fillStyle='#3b82f6';
+    ctx.fillText('S', cx-hw-16, cy);
+  } else {
+    ctx.fillStyle='#3b82f6';
+    ctx.fillText('S', cx+hw+16, cy);
+    ctx.fillStyle='#ef4444';
+    ctx.fillText('N', cx-hw-16, cy);
+  }
+}
+
+function drawDot(x,y,r){
+  ctx.beginPath();
+  ctx.arc(x,y,r,0,Math.PI*2);
+  ctx.fillStyle='#78350f';
+  ctx.fill();
+}
+function drawCross(x,y,s){
+  ctx.strokeStyle='#78350f';
+  ctx.lineWidth=1.8;
+  ctx.beginPath();
+  ctx.moveTo(x-s,y-s); ctx.lineTo(x+s,y+s);
+  ctx.moveTo(x+s,y-s); ctx.lineTo(x-s,y+s);
+  ctx.stroke();
+}
+
+// --- 方位磁針を描画 ---
+function drawCompass(x,y,angle,r,isMain){
+  ctx.save();
+  ctx.translate(x,y);
+
+  if(isMain){
+    // メイン方位磁針の外枠（影付き）
+    ctx.shadowColor='rgba(0,0,0,0.15)';
+    ctx.shadowBlur=8;
+    ctx.beginPath();
+    ctx.arc(0,0,r+3,0,Math.PI*2);
+    ctx.fillStyle='#fff';
+    ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.strokeStyle='#94a3b8';
+    ctx.lineWidth=1.5;
+    ctx.stroke();
+
+    // 目盛り
+    ctx.strokeStyle='#cbd5e1';
+    ctx.lineWidth=1;
+    for(var i=0;i<12;i++){
+      var a=i*Math.PI/6;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a)*(r-2), Math.sin(a)*(r-2));
+      ctx.lineTo(Math.cos(a)*(r+2), Math.sin(a)*(r+2));
+      ctx.stroke();
+    }
+  } else {
+    // グリッド方位磁針の外枠
+    ctx.beginPath();
+    ctx.arc(0,0,r,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,255,255,0.85)';
+    ctx.fill();
+    ctx.strokeStyle='#cbd5e1';
+    ctx.lineWidth=0.8;
+    ctx.stroke();
+  }
+
+  // 針を描画（回転）
+  ctx.rotate(angle);
+
+  if(isMain){
+    // N極側（赤い三角形）
+    ctx.beginPath();
+    ctx.moveTo(r-4, 0);
+    ctx.lineTo(-2, -5);
+    ctx.lineTo(-2, 5);
+    ctx.closePath();
+    ctx.fillStyle='#ef4444';
+    ctx.fill();
+
+    // S極側（青い三角形）
+    ctx.beginPath();
+    ctx.moveTo(-(r-4), 0);
+    ctx.lineTo(2, -5);
+    ctx.lineTo(2, 5);
+    ctx.closePath();
+    ctx.fillStyle='#60a5fa';
+    ctx.fill();
+
+    // 中央のピボット
+    ctx.beginPath();
+    ctx.arc(0,0,3,0,Math.PI*2);
+    ctx.fillStyle='#64748b';
+    ctx.fill();
+
+    // Nラベル
+    ctx.rotate(-angle);
+    ctx.fillStyle='#dc2626';
+    ctx.font='bold 9px sans-serif';
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    var nx = Math.cos(angle)*(r+12);
+    var ny = Math.sin(angle)*(r+12);
+    ctx.fillText('N', nx, ny);
+  } else {
+    // グリッド用の簡易針
+    var len = r - 2;
+    // N極（赤）
+    ctx.beginPath();
+    ctx.moveTo(len, 0);
+    ctx.lineTo(0, -2.2);
+    ctx.lineTo(0, 2.2);
+    ctx.closePath();
+    ctx.fillStyle='#ef4444';
+    ctx.fill();
+    // S極（青）
+    ctx.beginPath();
+    ctx.moveTo(-len, 0);
+    ctx.lineTo(0, -2.2);
+    ctx.lineTo(0, 2.2);
+    ctx.closePath();
+    ctx.fillStyle='#93c5fd';
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/* =====================================================================
+ * 磁力線の描画
+ *
+ * 磁力線は、磁界ベクトルに沿って小さなステップで
+ * 位置を更新しながら線を引くことで描画する（オイラー法による追跡）。
+ *
+ * 各ステップで:
+ *   1) 現在位置での磁界ベクトル B を計算
+ *   2) B を正規化して方向ベクトルを取得
+ *   3) 方向ベクトル × ステップサイズ だけ移動
+ *   4) 新しい位置に線を引く
+ * を繰り返す。画面外に出たら終了。
+ * ===================================================================== */
+function drawFieldLines(){
+  ctx.save();
+  ctx.strokeStyle='rgba(100,140,200,0.3)';
+  ctx.lineWidth=1.2;
+
+  if(S.mode==='wire'){
+    drawWireFieldLines();
+  } else {
+    drawTracedFieldLines();
+  }
+  ctx.restore();
+}
+
+// 直線電流: 同心円の磁力線 + 矢印
+function drawWireFieldLines(){
+  var n=8;
+  var maxR = Math.max(S.w,S.h)*0.6;
+  for(var i=1;i<=n;i++){
+    var r=30+i*40;
+    if(r>maxR) break;
+    ctx.beginPath();
+    ctx.arc(S.cx, S.cy, r, 0, Math.PI*2);
+    ctx.stroke();
+
+    // 矢印マーカー（4箇所）
+    for(var j=0;j<4;j++){
+      var a = j*Math.PI/2;
+      // 接線方向（右ねじの法則に基づく向き）
+      var dir = S.curDir;
+      var ax = S.cx + r*Math.cos(a);
+      var ay = S.cy + r*Math.sin(a);
+      var tx = -Math.sin(a)*dir;
+      var ty =  Math.cos(a)*dir;
+      drawArrowHead(ax,ay,tx,ty,6);
+    }
+  }
+}
+
+// 棒磁石・コイル: 磁力線を追跡して描画
+function drawTracedFieldLines(){
+  var starts = getFieldLineStarts();
+  for(var i=0;i<starts.length;i++){
+    traceLine(starts[i].x, starts[i].y, 1);
+  }
+}
+
+function getFieldLineStarts(){
+  var pts=[];
+  var n=CFG.FL_COUNT;
+  if(S.mode==='magnet'){
+    // N極の周囲から放射状に開始
+    var hl=CFG.MAG_HALF*S.strength;
+    var px=S.cx+hl, py=S.cy;
+    for(var i=0;i<n;i++){
+      var a=i/n*Math.PI*2;
+      pts.push({x:px+12*Math.cos(a), y:py+12*Math.sin(a)});
+    }
+  } else if(S.mode==='coil'){
+    // N極端から放射
+    var nEnd = S.curDir===1 ? S.cx+CFG.COIL_HW : S.cx-CFG.COIL_HW;
+    var dir  = S.curDir===1 ? 1 : -1;
+    for(var i=0;i<n;i++){
+      var a=i/n*Math.PI*2;
+      pts.push({x:nEnd+dir*10*Math.cos(a), y:S.cy+20*Math.sin(a)});
+    }
+  }
+  return pts;
+}
+
+function traceLine(sx,sy,dir){
+  ctx.beginPath();
+  ctx.moveTo(sx,sy);
+  var x=sx, y=sy;
+  var step=CFG.FL_STEP;
+  var arrowInterval=40;
+  var dist=0;
+
+  for(var i=0;i<CFG.FL_MAX;i++){
+    var f=getField(x,y);
+    var mag=Math.sqrt(f.x*f.x+f.y*f.y);
+    if(mag<1e-8) break;
+    var fx=f.x/mag, fy=f.y/mag;
+    x += fx*step*dir;
+    y += fy*step*dir;
+    if(x<-20||x>S.w+20||y<-20||y>S.h+20) break;
+    ctx.lineTo(x,y);
+    dist+=step;
+
+    // 一定間隔で矢印マーカー
+    if(dist>arrowInterval){
+      dist=0;
+      drawArrowHead(x,y,fx*dir,fy*dir,5);
+    }
+  }
+  ctx.stroke();
+}
+
+function drawArrowHead(x,y,dx,dy,s){
+  ctx.save();
+  ctx.fillStyle='rgba(100,140,200,0.45)';
+  ctx.beginPath();
+  var a=Math.atan2(dy,dx);
+  ctx.moveTo(x+Math.cos(a)*s, y+Math.sin(a)*s);
+  ctx.lineTo(x+Math.cos(a+2.5)*s*0.7, y+Math.sin(a+2.5)*s*0.7);
+  ctx.lineTo(x+Math.cos(a-2.5)*s*0.7, y+Math.sin(a-2.5)*s*0.7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+// --- 背景のドットグリッド ---
+function drawBgGrid(){
+  ctx.fillStyle='#e5e7eb';
+  var sp=CFG.GRID_SPACE;
+  var cols=Math.ceil(S.w/sp)+1;
+  var rows=Math.ceil(S.h/sp)+1;
+  var ox=(S.w-(cols-1)*sp)/2;
+  var oy=(S.h-(rows-1)*sp)/2;
+  for(var r=0;r<rows;r++){
+    for(var c=0;c<cols;c++){
+      ctx.beginPath();
+      ctx.arc(ox+c*sp, oy+r*sp, 1.2, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+
+// --- 法則の説明テキストを表示 ---
+function drawRuleHint(){
+  ctx.save();
+  ctx.font='12px sans-serif';
+  ctx.fillStyle='rgba(100,116,139,0.7)';
+  ctx.textAlign='left';
+  ctx.textBaseline='top';
+  var tx=10, ty=10;
+  if(S.mode==='magnet'){
+    ctx.fillText('磁力線: N極→S極', tx, ty);
+  } else if(S.mode==='wire'){
+    ctx.fillText('右ねじの法則: 電流の向きに右ねじを回すと磁界の向き', tx, ty);
+  } else {
+    ctx.fillText('右手の法則: 4本指を電流の向きに沿わせ、親指がN極', tx, ty);
+  }
+  ctx.restore();
+}
+
+/* =====================================================================
+ * メインループ
+ * ===================================================================== */
+function frame(){
+  // --- 物理更新 ---
+  updateCompass(S.compass, CFG.DT);
+  if(S.showGrid){
+    for(var i=0;i<S.grid.length;i++){
+      updateCompass(S.grid[i], CFG.DT);
+    }
+  }
+
+  // --- 描画 ---
+  ctx.clearRect(0,0,S.w,S.h);
+
+  // 背景グリッド
+  drawBgGrid();
+
+  // 磁力線
+  if(S.showFL) drawFieldLines();
+
+  // ソースの描画
+  switch(S.mode){
+    case 'magnet': drawMagnet(); break;
+    case 'wire':   drawWire(); break;
+    case 'coil':   drawCoil(); break;
+  }
+
+  // 法則のヒント
+  drawRuleHint();
+
+  // グリッド方位磁針
+  if(S.showGrid){
+    for(var i=0;i<S.grid.length;i++){
+      var g=S.grid[i];
+      // ソースに近すぎる方位磁針は描画しない
+      if(!isNearSource(g.x, g.y)){
+        drawCompass(g.x, g.y, g.angle, CFG.GRID_R, false);
+      }
+    }
+  }
+
+  // メイン方位磁針
+  drawCompass(S.compass.x, S.compass.y, S.compass.angle, CFG.MAIN_R, true);
+
+  requestAnimationFrame(frame);
+}
+
+// ソースに近いか判定（描画を抑制するため）
+function isNearSource(x,y){
+  var dx=x-S.cx, dy=y-S.cy;
+  if(S.mode==='magnet'){
+    var hl=CFG.MAG_HALF*S.strength+10;
+    return Math.abs(dx)<hl+10 && Math.abs(dy)<32;
+  }
+  if(S.mode==='wire'){
+    return dx*dx+dy*dy < 35*35;
+  }
+  if(S.mode==='coil'){
+    return Math.abs(dx)<CFG.COIL_HW+10 && Math.abs(dy)<CFG.COIL_HH+10;
+  }
+  return false;
+}
+
+/* =====================================================================
+ * インタラクション（マウス + タッチ）
+ * ===================================================================== */
+function getPos(e){
+  var rect=canvas.getBoundingClientRect();
+  var t = e.touches ? e.touches[0] : e;
+  return { x: t.clientX-rect.left, y: t.clientY-rect.top };
+}
+
+function onDown(e){
+  var p=getPos(e);
+  var dx=p.x-S.compass.x, dy=p.y-S.compass.y;
+  if(dx*dx+dy*dy < (CFG.MAIN_R+20)*(CFG.MAIN_R+20)){
+    S.dragging=true;
+    S.dragOff={x:dx,y:dy};
+    e.preventDefault();
+  }
+}
+function onMove(e){
+  if(!S.dragging) return;
+  var p=getPos(e);
+  S.compass.x = p.x - S.dragOff.x;
+  S.compass.y = p.y - S.dragOff.y;
+  e.preventDefault();
+}
+function onUp(){
+  S.dragging=false;
+}
+
+canvas.addEventListener('mousedown',onDown);
+canvas.addEventListener('mousemove',onMove);
+canvas.addEventListener('mouseup',onUp);
+canvas.addEventListener('mouseleave',onUp);
+canvas.addEventListener('touchstart',onDown,{passive:false});
+canvas.addEventListener('touchmove',onMove,{passive:false});
+canvas.addEventListener('touchend',onUp);
+
+/* =====================================================================
+ * UI構築（モード切替・コントロールパネル）
+ * ===================================================================== */
+var modes = [
+  {id:'magnet', label:'棒磁石'},
+  {id:'wire',   label:'直線電流'},
+  {id:'coil',   label:'コイル'}
+];
+
+function buildModeTabs(){
+  var nav=document.getElementById('modeTabs');
+  nav.innerHTML='';
+  modes.forEach(function(m){
+    var b=document.createElement('button');
+    b.className='mode-btn'+(m.id===S.mode?' active':'');
+    b.textContent=m.label;
+    b.onclick=function(){
+      S.mode=m.id;
+      // グリッドの角速度をリセット（切替時のアニメーション用）
+      S.grid.forEach(function(g){ g.omega=0; });
+      S.compass.omega=0;
+      buildModeTabs();
+      buildControls();
+    };
+    nav.appendChild(b);
+  });
+}
+
+function buildControls(){
+  var el=document.getElementById('controls');
+  el.innerHTML='';
+
+  // --- モード別コントロール ---
+  if(S.mode==='wire' || S.mode==='coil'){
+    var cg=div('cg');
+    cg.appendChild(lbl('電流の向き:'));
+    var btn=document.createElement('button');
+    btn.className='btn accent';
+    if(S.mode==='wire'){
+      btn.textContent=S.curDir===1?'手前 ⊙ → 反転':'奥 ⊗ → 反転';
+    } else {
+      btn.textContent='電流反転';
+    }
+    btn.onclick=function(){
+      S.curDir*=-1;
+      S.grid.forEach(function(g){ g.omega=0; });
+      S.compass.omega=0;
+      buildControls();
+    };
+    cg.appendChild(btn);
+    el.appendChild(cg);
+  }
+
+  // --- 強さスライダー ---
+  var sg=div('cg');
+  sg.appendChild(lbl(S.mode==='magnet'?'磁石の強さ:':'電流の強さ:'));
+  var sl=document.createElement('input');
+  sl.type='range'; sl.min='0.3'; sl.max='2'; sl.step='0.05';
+  sl.value=S.strength;
+  sl.oninput=function(){ S.strength=parseFloat(this.value); };
+  sg.appendChild(sl);
+  el.appendChild(sg);
+
+  // --- 磁力線トグル ---
+  var fg=div('cg');
+  var fb=document.createElement('button');
+  fb.className='btn'+(S.showFL?' on':'');
+  fb.textContent='磁力線';
+  fb.onclick=function(){ S.showFL=!S.showFL; buildControls(); };
+  fg.appendChild(fb);
+  el.appendChild(fg);
+
+  // --- グリッドトグル ---
+  var gg=div('cg');
+  var gb=document.createElement('button');
+  gb.className='btn'+(S.showGrid?' on':'');
+  gb.textContent='グリッド';
+  gb.onclick=function(){ S.showGrid=!S.showGrid; buildControls(); };
+  gg.appendChild(gb);
+  el.appendChild(gg);
+}
+
+function div(cls){ var d=document.createElement('div'); d.className=cls; return d; }
+function lbl(txt){ var s=document.createElement('span'); s.className='cl'; s.textContent=txt; return s; }
+
+/* =====================================================================
+ * 起動
+ * ===================================================================== */
+window.addEventListener('resize', resize);
+resize();
+buildModeTabs();
+buildControls();
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
